@@ -35,9 +35,10 @@
 - PHP: a public static method of a class now bridges, records and diffs like a top-level
   function when the class's file can be replaced (one declaration, no top-level code), every
   public member is a static method and the class holds no static properties. The wrapper replaces
-  the class with a `final class` of the same name. A class with instance methods (including a
-  non-public constructor), static properties, other public members or a default that names a class
-  constant or an imported constant keeps all its static methods in PHP, with the reason. A class with one kept method
+  the class with a `final class` of the same name. A class with public instance methods or a
+  non-public constructor, static properties, other public members, a method that returns by
+  reference or a default that names a class constant or an imported constant or creates an object
+  keeps all its static methods in PHP, with the reason. A class with one kept method
   keeps all its methods, whether the reason is a `void` return or `--keep`, and the wrapper keeps
   a default that ends in `)` (`array()`, `(1)`) (#1046 by @Ilhan-separ).
 

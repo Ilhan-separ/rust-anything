@@ -725,6 +725,15 @@ fn function_fn(
     if name.starts_with("__") {
         blocker = Some(format!("`{name}` is a magic method"));
     }
+    if sep == "::"
+        && named_children(node)
+            .iter()
+            .any(|c| c.kind() == "reference_modifier")
+    {
+        blocker.get_or_insert_with(|| {
+            "returns by reference (`&`), so the wrapper cannot preserve the reference".into()
+        });
+    }
     let mut params = Vec::new();
     let mut by_reference: Vec<String> = Vec::new();
     let mut signature = String::new();
@@ -976,6 +985,13 @@ fn mentions_identifier(code: &str, name: &str) -> bool {
         .any(|word| word.trim_start_matches('\\') == name)
 }
 
+/// Whether a default expression creates an object (`new`), including a nested initializer. The
+/// wrapper copies neither the class import nor the constructor semantics.
+fn creates_object(code: &str) -> bool {
+    code.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\\'))
+        .any(|word| word.eq_ignore_ascii_case("new"))
+}
+
 /// Why the file cannot be replaced by a wrapper that holds only the class: top-level code (a
 /// `define`, a `require`, a side effect) or another declaration would be dropped.
 fn file_class_reason(root: Node) -> Option<String> {
@@ -1145,6 +1161,13 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
                                 .cloned()
                         })
                     });
+                    let object_default = methods.iter().find_map(|f| {
+                        f.params.iter().find_map(|p| {
+                            let d = p.default.as_deref()?;
+                            let code = super::effects::blank(super::Lang::Php, d);
+                            creates_object(&code).then(|| d.trim().to_string())
+                        })
+                    });
                     let reason = file_reason
                         .as_ref()
                         .map(|r| format!("`{class}` {r}"))
@@ -1162,6 +1185,14 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
                                 format!(
                                     "`{class}` has a default that names an imported constant \
                                      (`{name}`), so its static methods stay in PHP"
+                                )
+                            })
+                        })
+                        .or_else(|| {
+                            object_default.map(|d| {
+                                format!(
+                                    "`{class}` has a default that creates an object (`{d}`), so \
+                                     its static methods stay in PHP"
                                 )
                             })
                         });
@@ -1591,6 +1622,43 @@ final class Field {
         let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["p"], "{fns:?}");
         assert!(fns[0].blocker.is_none(), "{fns:?}");
+    }
+
+    #[test]
+    fn a_reference_returning_method_keeps_the_class() {
+        let fns = exports(
+            "src/Ref.php",
+            "<?php final class Ref { public static function &identity(int &$x): int { return $x; } public static function count(int $x): int { return $x; } }",
+        );
+        assert!(
+            fns.iter().all(|f| f
+                .blocker
+                .as_deref()
+                .is_some_and(|b| b.contains("returns by reference"))),
+            "{fns:?}"
+        );
+    }
+
+    #[test]
+    fn a_default_that_creates_an_object_keeps_the_class() {
+        for src in [
+            "<?php\nnamespace App;\nuse stdClass as Value;\nfinal class Defaults { public static function f($x = new Value()): mixed { return $x; } }",
+            "<?php\nnamespace App;\nfinal class Defaults { public static function f($x = [new \\stdClass()]): mixed { return $x; } }",
+        ] {
+            let fns = exports("src/Defaults.php", src);
+            assert!(
+                fns[0]
+                    .blocker
+                    .as_deref()
+                    .is_some_and(|b| b.contains("creates an object")),
+                "{src}: {fns:?}"
+            );
+        }
+        let literal = exports(
+            "src/Defaults.php",
+            "<?php\nnamespace App;\nfinal class Defaults { public static function f(string $s = 'new Value()'): string { return $s; } }",
+        );
+        assert!(literal[0].blocker.is_none(), "{literal:?}");
     }
 
     #[test]

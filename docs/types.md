@@ -315,12 +315,14 @@ A parameter with no type takes the type of its default, else `serde_json::Value`
 
 A public static method of a class crosses the bridge like a function only when the wrapper can
 replace the class's file: one declaration, no top-level code (a `define`, a `require` or a side
-effect), every public member a static method and no static property. A class with an instance
-method (including a non-public constructor), a public constant or property, a static property, a
-trait, a parent, an interface or a default that names a class constant or an imported constant
-keeps all its static methods in PHP, with the reason: the generated wrapper replaces the whole
-class and the whole file, and PHP has no partial classes. A class with one kept method keeps all
-its methods, whether the reason is a `void` return or `--keep`.
+effect), every public member a static method and no static property. A class with a public
+instance method, a non-public constructor, a public constant or property, a static property, a
+trait, a parent, an interface, a method that returns by reference or a default that names a class
+constant or an imported constant or creates an object keeps all its static methods in PHP, with
+the reason: the generated wrapper replaces the whole class and the whole file, and PHP has no
+partial classes. Private and protected instance helpers other than the constructor do not block:
+the wrapper has no instance methods, and the port carries their logic. A class with one kept
+method keeps all its methods, whether the reason is a `void` return or `--keep`.
 
 ## PowerShell
 
