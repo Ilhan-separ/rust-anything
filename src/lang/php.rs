@@ -841,8 +841,8 @@ fn modifiers<'a>(node: Node, source: &'a str) -> Vec<&'a str> {
 }
 
 /// Why a class cannot be replaced by a wrapper that only holds its public static methods. Private
-/// and protected members are left out: the port carries the logic of the methods it replaces, and
-/// nothing outside the class can reach them.
+/// and protected members are left out, except the constructor: the wrapper has none, so a class
+/// the original made impossible to construct would become instantiable.
 fn class_reason(item: Node, class: &str, source: &str) -> Option<String> {
     let body = item.child_by_field_name("body")?;
     let (mut instance, mut public_property, mut static_property, mut public_const, mut trait_use) =
@@ -850,8 +850,13 @@ fn class_reason(item: Node, class: &str, source: &str) -> Option<String> {
     for member in named_children(body) {
         let mods = modifiers(member, source);
         let public = !mods.iter().any(|m| matches!(*m, "private" | "protected"));
+        let constructor = member
+            .child_by_field_name("name")
+            .is_some_and(|n| text(n, source).eq_ignore_ascii_case("__construct"));
         match member.kind() {
-            "method_declaration" if public && !mods.contains(&"static") => instance = true,
+            "method_declaration" if !mods.contains(&"static") && (public || constructor) => {
+                instance = true
+            }
             "property_declaration" => {
                 if mods.contains(&"static") {
                     static_property = true;
@@ -892,6 +897,46 @@ fn class_reason(item: Node, class: &str, source: &str) -> Option<String> {
         Some(format!(
             "`{class}` has public constants, so its static methods stay in PHP"
         ))
+    } else {
+        None
+    }
+}
+
+/// Why the file cannot be replaced by a wrapper that holds only the class: top-level code (a
+/// `define`, a `require`, a side effect) or another declaration would be dropped.
+fn file_class_reason(root: Node) -> Option<String> {
+    let mut declarations = 0usize;
+    let mut code = false;
+    fn scan(items: Vec<Node>, declarations: &mut usize, code: &mut bool) {
+        for item in items {
+            match item.kind() {
+                "namespace_definition" | "declare_statement" => {
+                    if let Some(body) = item.child_by_field_name("body") {
+                        scan(named_children(body), declarations, code);
+                    }
+                }
+                "namespace_use_declaration" | "comment" | "php_tag" => {}
+                "function_definition"
+                | "class_declaration"
+                | "interface_declaration"
+                | "trait_declaration"
+                | "enum_declaration" => *declarations += 1,
+                _ => *code = true,
+            }
+        }
+    }
+    scan(named_children(root), &mut declarations, &mut code);
+    if code {
+        Some(
+            "is in a file with top-level code (a constant, a require or a side effect), so the \
+             wrapper cannot replace the file"
+                .into(),
+        )
+    } else if declarations > 1 {
+        Some(
+            "shares its file with another declaration, so the wrapper cannot replace the file"
+                .into(),
+        )
     } else {
         None
     }
@@ -947,6 +992,7 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
     let Some(tree) = syntax::parse(&language(), source) else {
         return Vec::new();
     };
+    let file_reason = file_class_reason(tree.root_node());
     let mut out = Vec::new();
     let mut namespace = String::new();
     let visit = |items: Vec<Node>, namespace: &mut String, out: &mut Vec<ExportedFn>| {
@@ -990,25 +1036,29 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
                         })
                         .filter_map(|m| function_fn(path, &receiver, "::", m, source))
                         .collect();
-                    // The wrapper replaces the class as a whole: one method that cannot cross the
-                    // bridge, or a default that names the class itself, keeps all of them in PHP.
-                    let self_default = methods.iter().any(|f| {
-                        f.params.iter().any(|p| {
-                            p.default.as_deref().is_some_and(|d| {
-                                d.contains("self::")
-                                    || d.contains("static::")
-                                    || d.contains("parent::")
+                    // The wrapper replaces the class's file and the class as a whole: top-level
+                    // code or another declaration, one method that cannot cross the bridge, or a
+                    // default that names a class constant keeps all of them in PHP.
+                    let class_constant_default = methods.iter().find_map(|f| {
+                        f.params.iter().find_map(|p| {
+                            let d = p.default.as_deref()?;
+                            super::effects::blank(super::Lang::Php, d)
+                                .contains("::")
+                                .then(|| d.trim().to_string())
+                        })
+                    });
+                    let reason = file_reason
+                        .as_ref()
+                        .map(|r| format!("`{class}` {r}"))
+                        .or_else(|| class_reason(item, class, source))
+                        .or_else(|| {
+                            class_constant_default.map(|d| {
+                                format!(
+                                    "`{class}` has a default that names a class constant (`{d}`), \
+                                     so its static methods stay in PHP"
+                                )
                             })
-                        })
-                    });
-                    let reason = class_reason(item, class, source).or_else(|| {
-                        self_default.then(|| {
-                            format!(
-                                "`{class}` has a default that refers to the class itself, so its \
-                                 static methods stay in PHP"
-                            )
-                        })
-                    });
+                        });
                     if let Some(reason) = reason {
                         for f in &mut methods {
                             f.blocker.get_or_insert_with(|| reason.clone());
@@ -1165,12 +1215,14 @@ eval('1;');
         assert!(fns[1].blocker.as_deref().unwrap().contains("generator"));
         assert!(fns[2].blocker.as_deref().unwrap().contains("...$args"));
         assert_eq!(fns[3].params[1].ts_type, "number");
+        // The class shares a file with top-level code and other declarations, so the file
+        // reason is the one that keeps it.
         assert!(
             fns[3]
                 .blocker
                 .as_deref()
                 .unwrap()
-                .contains("instance methods"),
+                .contains("cannot replace the file"),
             "{:?}",
             fns[3].blocker
         );
@@ -1178,76 +1230,134 @@ eval('1;');
 
     #[test]
     fn a_class_is_bridged_only_when_its_public_members_are_static_methods() {
-        let src = r#"<?php
+        let sources: [(&str, &str); 12] = [
+            (
+                "src/Pure.php",
+                r#"<?php
 namespace App;
-
 final class Pure {
     public static function a(int $x): int { return $x; }
     private static function helper(): int { return 1; }
     private function hidden(): void {}
 }
-
+"#,
+            ),
+            (
+                "src/Blend.php",
+                r#"<?php
+namespace App;
 final class Blend {
     public static function b(int $x): int { return $x; }
     public function c(): string { return 'c'; }
 }
-
+"#,
+            ),
+            (
+                "src/Consts.php",
+                r#"<?php
+namespace App;
 final class Consts {
     public const LIMIT = 3;
     public static function d(int $x): int { return min($x, self::LIMIT); }
 }
-
+"#,
+            ),
+            (
+                "src/Child.php",
+                r#"<?php
+namespace App;
 final class Child extends Pure {
     public static function e(): int { return 1; }
 }
-
+"#,
+            ),
+            (
+                "src/Gen.php",
+                r#"<?php
+namespace App;
 final class Gen {
     public static function g(): \Generator { yield 1; }
     public static function h(int $x): int { return $x; }
 }
-
+"#,
+            ),
+            (
+                "src/Def.php",
+                r#"<?php
+namespace App;
 final class Def {
     private const LIMIT = 3;
     public static function f(int $x = self::LIMIT): int { return $x; }
 }
-
-trait Helper {}
-
+"#,
+            ),
+            (
+                "src/Uses.php",
+                r#"<?php
+namespace App;
 final class Uses {
     use Helper;
     public static function i(): int { return 1; }
 }
-
-
+"#,
+            ),
+            (
+                "src/Props.php",
+                r#"<?php
+namespace App;
 final class Props {
     public static $cache = 1;
     public static function k(): int { return 1; }
 }
-
-interface Marker {}
-
+"#,
+            ),
+            (
+                "src/Impl.php",
+                r#"<?php
+namespace App;
 final class Impl implements Marker {
     public static function l(): int { return 1; }
 }
-
+"#,
+            ),
+            (
+                "src/Guarded.php",
+                r#"<?php
+namespace App;
 final class Guarded {
     protected const LIMIT = 3;
     protected int $cache = 1;
     protected function hidden(): void {}
     public static function m(): int { return 1; }
 }
-
+"#,
+            ),
+            (
+                "src/Cache.php",
+                r#"<?php
+namespace App;
 final class Cache {
     private static $seen = 0;
     public static function n(): int { return 1; }
 }
-
+"#,
+            ),
+            (
+                "src/Field.php",
+                r#"<?php
+namespace App;
 final class Field {
     public int $x = 1;
     public static function o(): int { return 1; }
 }
-"#;
-        let fns = exports("src/classes.php", src);
+"#,
+            ),
+        ];
+        let mut fns = Vec::new();
+        for (file, src) in sources {
+            fns.extend(exports(file, src));
+        }
+
         let by = |name: &str| {
             fns.iter()
                 .find(|f| f.name == name)
@@ -1300,7 +1410,7 @@ final class Field {
                 .blocker
                 .as_deref()
                 .unwrap()
-                .contains("default that refers to the class itself"),
+                .contains("names a class constant"),
             "{:?}",
             by("f").blocker
         );
@@ -1345,6 +1455,73 @@ final class Field {
                 .contains("public properties"),
             "{:?}",
             by("o").blocker
+        );
+    }
+
+    #[test]
+    fn a_class_with_a_non_public_constructor_stays() {
+        for src in [
+            "<?php final class Ctor { private function __construct() {} public static function f(): int { return 1; } }",
+            "<?php final class Ctor { protected function __construct() {} public static function f(): int { return 1; } }",
+        ] {
+            let fns = exports("src/Ctor.php", src);
+            assert!(
+                fns.iter().all(|f| f
+                    .blocker
+                    .as_deref()
+                    .is_some_and(|b| b.contains("instance methods"))),
+                "{src}: {fns:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_default_that_names_a_class_constant_keeps_the_class() {
+        for src in [
+            "<?php final class Def { public static function f(int $x = Def::LIMIT): int { return $x; } }",
+            "<?php final class Def { public static function f(int $x = Other::LIMIT): int { return $x; } }",
+            "<?php final class Def { private const LIMIT = 3; public static function f(int $x = self :: LIMIT): int { return $x; } }",
+        ] {
+            let fns = exports("src/Def.php", src);
+            assert!(
+                fns[0]
+                    .blocker
+                    .as_deref()
+                    .is_some_and(|b| b.contains("class constant")),
+                "{src}: {fns:?}"
+            );
+        }
+        let literal = exports(
+            "src/Literal.php",
+            "<?php final class Literal { public static function f(string $s = 'a::b'): string { return $s; } }",
+        );
+        assert!(literal[0].blocker.is_none(), "{literal:?}");
+    }
+
+    #[test]
+    fn a_class_file_must_be_replaceable_as_a_whole() {
+        let kept = [
+            "<?php final class A { public static function a(): int { return 1; } } final class B { public function b(): int { return 2; } }",
+            "<?php define('LIMIT', 3); final class A { public static function a(): int { return 1; } }",
+            "<?php function helper(): int { return 1; } final class A { public static function a(): int { return 1; } }",
+        ];
+        for src in kept {
+            let fns = exports("src/A.php", src);
+            assert!(
+                fns.iter().any(|f| f.name == "a"
+                    && f.blocker
+                        .as_deref()
+                        .is_some_and(|b| b.contains("cannot replace the file"))),
+                "{src}: {fns:?}"
+            );
+        }
+        let clean = exports(
+            "src/A.php",
+            "<?php final class A { public static function a(): int { return 1; } }",
+        );
+        assert!(
+            clean.iter().any(|f| f.name == "a" && f.blocker.is_none()),
+            "{clean:?}"
         );
     }
 

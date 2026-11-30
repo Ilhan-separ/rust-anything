@@ -313,12 +313,14 @@ A declared type wins, except `array` and `mixed`, where a phpdoc type is used wh
 A parameter with no type takes the type of its default, else `serde_json::Value`. A declared
 `callable` or class type, a parameter by reference, `...$args` and generators are refused.
 
-A public static method of a class crosses the bridge like a function when every public member of
-the class is a static method and the class holds no static properties. A class with an instance
-method, a public constant or property, a static property, a trait, a parent or an interface keeps
-its static methods in PHP, with the reason: the generated wrapper replaces the whole class, and
-PHP has no partial classes. A class with one kept method keeps all its methods, whether the
-reason is a `void` return or `--keep`.
+A public static method of a class crosses the bridge like a function only when the wrapper can
+replace the class's file: one declaration, no top-level code (a `define`, a `require` or a side
+effect), every public member a static method and no static property. A class with an instance
+method (including a non-public constructor), a public constant or property, a static property, a
+trait, a parent, an interface or a default that names a class constant keeps all its static
+methods in PHP, with the reason: the generated wrapper replaces the whole class and the whole
+file, and PHP has no partial classes. A class with one kept method keeps all its methods,
+whether the reason is a `void` return or `--keep`.
 
 ## PowerShell
 

@@ -3678,7 +3678,7 @@ fn php_static_methods_bridge_record_and_diff() {
         .iter()
         .map(|j| (j.name.as_str(), j.reason.as_str()))
         .collect();
-    assert_eq!(kept.len(), 4, "{kept:?}");
+    assert_eq!(kept.len(), 6, "{kept:?}");
     assert!(
         kept.contains(&(
             "cap",
@@ -3690,6 +3690,22 @@ fn php_static_methods_bridge_record_and_diff() {
         kept.contains(&(
             "twice",
             "`Blend` also has instance methods, so its static methods stay in PHP"
+        )),
+        "{kept:?}"
+    );
+    assert!(
+        kept.contains(&(
+            "bounded",
+            "`Defined` is in a file with top-level code (a constant, a require or a side effect), \
+             so the wrapper cannot replace the file"
+        )),
+        "{kept:?}"
+    );
+    assert!(
+        kept.contains(&(
+            "one",
+            "`StaticHelper` shares its file with another declaration, so the wrapper cannot \
+             replace the file"
         )),
         "{kept:?}"
     );
@@ -3716,6 +3732,8 @@ fn php_static_methods_bridge_record_and_diff() {
     }
     assert!(!port.contains("pub fn size"), "{port}");
     assert!(!port.contains("pub fn reset"), "{port}");
+    assert!(!port.contains("pub fn bounded"), "{port}");
+    assert!(!port.contains("pub fn one"), "{port}");
     let wrapper = std::fs::read_to_string(dir.join(codegen_php::wrapper_path(&manifest))).unwrap();
     for expected in [
         "namespace Acme\\StaticText {",
@@ -3729,6 +3747,9 @@ fn php_static_methods_bridge_record_and_diff() {
     assert!(!wrapper.contains("class Blend"), "{wrapper}");
     assert!(!wrapper.contains("class Consts"), "{wrapper}");
     assert!(!wrapper.contains("class Voided"), "{wrapper}");
+    assert!(!wrapper.contains("class Defined"), "{wrapper}");
+    assert!(!wrapper.contains("class StaticHelper"), "{wrapper}");
+    assert!(!wrapper.contains("class InstanceHelper"), "{wrapper}");
     let lint = Command::new("php")
         .arg("-l")
         .arg(dir.join(codegen_php::wrapper_path(&manifest)))
