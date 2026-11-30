@@ -832,11 +832,12 @@ fn function_fn(
     })
 }
 
-fn modifiers<'a>(node: Node, source: &'a str) -> Vec<&'a str> {
+/// PHP keywords are case-insensitive: `PRIVATE` is as private as `private`.
+fn modifiers(node: Node, source: &str) -> Vec<String> {
     named_children(node)
         .iter()
         .filter(|c| c.kind().ends_with("_modifier"))
-        .map(|c| text(*c, source))
+        .map(|c| text(*c, source).to_ascii_lowercase())
         .collect()
 }
 
@@ -849,16 +850,20 @@ fn class_reason(item: Node, class: &str, source: &str) -> Option<String> {
         (false, false, false, false, false);
     for member in named_children(body) {
         let mods = modifiers(member, source);
-        let public = !mods.iter().any(|m| matches!(*m, "private" | "protected"));
+        let public = !mods
+            .iter()
+            .any(|m| matches!(m.as_str(), "private" | "protected"));
         let constructor = member
             .child_by_field_name("name")
             .is_some_and(|n| text(n, source).eq_ignore_ascii_case("__construct"));
         match member.kind() {
-            "method_declaration" if !mods.contains(&"static") && (public || constructor) => {
+            "method_declaration"
+                if !mods.iter().any(|m| m.as_str() == "static") && (public || constructor) =>
+            {
                 instance = true
             }
             "property_declaration" => {
-                if mods.contains(&"static") {
+                if mods.iter().any(|m| m.as_str() == "static") {
                     static_property = true;
                 }
                 if public {
@@ -902,6 +907,75 @@ fn class_reason(item: Node, class: &str, source: &str) -> Option<String> {
     }
 }
 
+/// The local names of constants imported with `use const` (`LIMIT` for
+/// `use const PHP_INT_MAX as LIMIT`). The wrapper copies neither the import nor the constant.
+fn imported_constants(root: Node, source: &str) -> Vec<String> {
+    fn clause_name(clause: Node, source: &str) -> Option<String> {
+        let alias = clause
+            .child_by_field_name("alias")
+            .map(|a| text(a, source).to_string());
+        let name = clause.named_child(0).map(|n| text(n, source))?;
+        Some(alias.unwrap_or_else(|| name.rsplit('\\').next().unwrap_or(name).to_string()))
+    }
+    fn collect(items: Vec<Node>, source: &str, out: &mut Vec<String>) {
+        for item in items {
+            match item.kind() {
+                "namespace_definition" => {
+                    if let Some(body) = item.child_by_field_name("body") {
+                        collect(named_children(body), source, out);
+                    }
+                }
+                "namespace_use_declaration" => {
+                    let declared = item.child_by_field_name("type").map(|t| text(t, source));
+                    if let Some(group) = item.child_by_field_name("body") {
+                        for clause in named_children(group)
+                            .into_iter()
+                            .filter(|c| c.kind() == "namespace_use_clause")
+                        {
+                            let kind = clause
+                                .child_by_field_name("type")
+                                .map(|t| text(t, source))
+                                .or(declared);
+                            if kind.is_some_and(|k| k.eq_ignore_ascii_case("const"))
+                                && let Some(name) = clause_name(clause, source)
+                            {
+                                out.push(name);
+                            }
+                        }
+                    } else {
+                        let mut kind = declared;
+                        for clause in named_children(item)
+                            .into_iter()
+                            .filter(|c| c.kind() == "namespace_use_clause")
+                        {
+                            if let Some(t) =
+                                clause.child_by_field_name("type").map(|t| text(t, source))
+                            {
+                                kind = Some(t);
+                            }
+                            if kind.is_some_and(|k| k.eq_ignore_ascii_case("const"))
+                                && let Some(name) = clause_name(clause, source)
+                            {
+                                out.push(name);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect(named_children(root), source, &mut out);
+    out
+}
+
+/// Whether a default expression mentions `name` as a whole identifier (not inside a string).
+fn mentions_identifier(code: &str, name: &str) -> bool {
+    code.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\\'))
+        .any(|word| word.trim_start_matches('\\') == name)
+}
+
 /// Why the file cannot be replaced by a wrapper that holds only the class: top-level code (a
 /// `define`, a `require`, a side effect) or another declaration would be dropped.
 fn file_class_reason(root: Node) -> Option<String> {
@@ -910,9 +984,20 @@ fn file_class_reason(root: Node) -> Option<String> {
     fn scan(items: Vec<Node>, declarations: &mut usize, code: &mut bool) {
         for item in items {
             match item.kind() {
-                "namespace_definition" | "declare_statement" => {
+                "namespace_definition" => {
                     if let Some(body) = item.child_by_field_name("body") {
                         scan(named_children(body), declarations, code);
+                    }
+                }
+                "declare_statement" => {
+                    // `declare_statement` has no `body` field: a block or a following statement
+                    // is an executable form, while `declare(strict_types=1);` is only the
+                    // directive and stays transparent.
+                    if named_children(item)
+                        .iter()
+                        .any(|c| c.kind() != "declare_directive")
+                    {
+                        *code = true;
                     }
                 }
                 "namespace_use_declaration" | "comment" | "php_tag" => {}
@@ -993,6 +1078,7 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
         return Vec::new();
     };
     let file_reason = file_class_reason(tree.root_node());
+    let imported_consts = imported_constants(tree.root_node(), source);
     let mut out = Vec::new();
     let mut namespace = String::new();
     let visit = |items: Vec<Node>, namespace: &mut String, out: &mut Vec<ExportedFn>| {
@@ -1031,8 +1117,10 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
                         .filter(|m| m.kind() == "method_declaration")
                         .filter(|m| {
                             let mods = modifiers(*m, source);
-                            !mods.iter().any(|x| matches!(*x, "private" | "protected"))
-                                && mods.contains(&"static")
+                            !mods
+                                .iter()
+                                .any(|x| matches!(x.as_str(), "private" | "protected"))
+                                && mods.iter().any(|x| x.as_str() == "static")
                         })
                         .filter_map(|m| function_fn(path, &receiver, "::", m, source))
                         .collect();
@@ -1047,6 +1135,16 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
                                 .then(|| d.trim().to_string())
                         })
                     });
+                    let imported_constant_default = methods.iter().find_map(|f| {
+                        f.params.iter().find_map(|p| {
+                            let d = p.default.as_deref()?;
+                            let code = super::effects::blank(super::Lang::Php, d);
+                            imported_consts
+                                .iter()
+                                .find(|name| mentions_identifier(&code, name))
+                                .cloned()
+                        })
+                    });
                     let reason = file_reason
                         .as_ref()
                         .map(|r| format!("`{class}` {r}"))
@@ -1056,6 +1154,14 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
                                 format!(
                                     "`{class}` has a default that names a class constant (`{d}`), \
                                      so its static methods stay in PHP"
+                                )
+                            })
+                        })
+                        .or_else(|| {
+                            imported_constant_default.map(|name| {
+                                format!(
+                                    "`{class}` has a default that names an imported constant \
+                                     (`{name}`), so its static methods stay in PHP"
                                 )
                             })
                         });
@@ -1463,6 +1569,7 @@ final class Field {
         for src in [
             "<?php final class Ctor { private function __construct() {} public static function f(): int { return 1; } }",
             "<?php final class Ctor { protected function __construct() {} public static function f(): int { return 1; } }",
+            "<?php final class Ctor { PRIVATE function __construct() {} PUBLIC static function f(): int { return 1; } }",
         ] {
             let fns = exports("src/Ctor.php", src);
             assert!(
@@ -1473,6 +1580,17 @@ final class Field {
                 "{src}: {fns:?}"
             );
         }
+    }
+
+    #[test]
+    fn mixed_case_modifiers_are_read_like_their_lowercase_spelling() {
+        let fns = exports(
+            "src/Cased.php",
+            "<?php final class Cased { PRIVATE static function hidden(int $x): int { return $x; } PUBLIC static function p(int $x): int { return $x; } }",
+        );
+        let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["p"], "{fns:?}");
+        assert!(fns[0].blocker.is_none(), "{fns:?}");
     }
 
     #[test]
@@ -1499,11 +1617,36 @@ final class Field {
     }
 
     #[test]
+    fn a_default_that_names_an_imported_constant_keeps_the_class() {
+        for src in [
+            "<?php\nnamespace App;\nuse const PHP_INT_MAX as LIMIT;\nfinal class Defaults { public static function f(int $x = LIMIT): int { return $x; } }",
+            "<?php\nnamespace App;\nuse const Foo\\{BAR as LIMIT};\nfinal class Defaults { public static function f(int $x = LIMIT): int { return $x; } }",
+        ] {
+            let fns = exports("src/Defaults.php", src);
+            assert!(
+                fns[0]
+                    .blocker
+                    .as_deref()
+                    .is_some_and(|b| b.contains("imported constant (`LIMIT`)")),
+                "{src}: {fns:?}"
+            );
+        }
+        for src in [
+            "<?php\nnamespace App;\nfinal class Defaults { public static function f(int $x = PHP_INT_MAX): int { return $x; } }",
+            "<?php\nnamespace App;\nuse const PHP_INT_MAX as LIMIT;\nfinal class Defaults { public static function f(string $s = 'LIMIT'): string { return $s; } }",
+        ] {
+            let fns = exports("src/Defaults.php", src);
+            assert!(fns[0].blocker.is_none(), "{src}: {fns:?}");
+        }
+    }
+
+    #[test]
     fn a_class_file_must_be_replaceable_as_a_whole() {
         let kept = [
             "<?php final class A { public static function a(): int { return 1; } } final class B { public function b(): int { return 2; } }",
             "<?php define('LIMIT', 3); final class A { public static function a(): int { return 1; } }",
             "<?php function helper(): int { return 1; } final class A { public static function a(): int { return 1; } }",
+            "<?php declare(ticks=1) { require 'bootstrap.php'; } final class A { public static function a(): int { return 1; } }",
         ];
         for src in kept {
             let fns = exports("src/A.php", src);
@@ -1517,7 +1660,7 @@ final class Field {
         }
         let clean = exports(
             "src/A.php",
-            "<?php final class A { public static function a(): int { return 1; } }",
+            "<?php declare(strict_types=1); final class A { public static function a(): int { return 1; } }",
         );
         assert!(
             clean.iter().any(|f| f.name == "a" && f.blocker.is_none()),
