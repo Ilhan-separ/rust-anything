@@ -112,10 +112,33 @@ fn signature(f: &ExportedFn) -> String {
     crate::lang::ruby::signature(f)
 }
 
+/// One generated function or method. The signature can carry a multiline default copied from the
+/// source; the writer must not indent its continuation lines, or the spaces become string content.
+struct Entry {
+    signature: String,
+    body: String,
+}
+
 /// A wrapper entry: a top-level function, or the static methods of one class.
 enum Def {
-    Function(String),
-    Class { name: String, methods: Vec<String> },
+    Function(Entry),
+    Class { name: String, methods: Vec<Entry> },
+}
+
+/// Write an entry with `indent` at the start of its signature and body lines. The signature's
+/// continuation lines are written as they are: a multiline string default keeps its bytes, and a
+/// multiline array or heredoc default stays valid PHP.
+fn write_entry(out: &mut String, entry: &Entry, indent: &str) {
+    let mut signature = entry.signature.split('\n');
+    if let Some(first) = signature.next() {
+        let _ = writeln!(out, "{indent}{first}");
+    }
+    for line in signature {
+        let _ = writeln!(out, "{line}");
+    }
+    for line in entry.body.lines() {
+        let _ = writeln!(out, "{indent}{line}");
+    }
 }
 
 /// The class a static method belongs to (`Acme\Text\Words::count` → `Words`).
@@ -160,6 +183,17 @@ pub fn wrapper(m: &Manifest) -> String {
     for f in &m.exports {
         let (ns, _) = qualified(f);
         let args: Vec<String> = f.params.iter().map(|p| format!("${}", p.name)).collect();
+        let method = method_class(f);
+        let vis = if method.is_some() {
+            "public static "
+        } else {
+            ""
+        };
+        let signature = format!(
+            "{vis}function {name}({sig})",
+            name = f.name,
+            sig = signature(f),
+        );
         let body = if !f.mutates.is_empty() || f.prints {
             // The dispatcher answers `{ret, after, error, stdout}`: each parameter taken by
             // reference gets its value after the call, the text is echoed, then the result is
@@ -171,29 +205,21 @@ pub fn wrapper(m: &Manifest) -> String {
                 .map(|(n, p)| format!("    ${p} = $answer['after'][{n}];\n"))
                 .collect();
             format!(
-                "function {name}({sig})\n{{\n    $answer = \\RustAnything\\{class}::call('{name}', [{args}]);\n{writes}    \
+                "{{\n    $answer = \\RustAnything\\{class}::call('{name}', [{args}]);\n{writes}    \
                  if ($answer['stdout'] !== '') {{\n        echo $answer['stdout'];\n    }}\n    \
                  if ($answer['error'] !== null) {{\n        throw \\RustAnything\\Codec::error((string) $answer['error']);\n    }}\n    \
                  return $answer['ret'];\n}}",
                 name = f.name,
-                sig = signature(f),
                 args = args.join(", "),
             )
         } else {
             format!(
-                "function {name}({sig})\n{{\n    return \\RustAnything\\{class}::call('{name}', [{args}]);\n}}",
+                "{{\n    return \\RustAnything\\{class}::call('{name}', [{args}]);\n}}",
                 name = f.name,
-                sig = signature(f),
                 args = args.join(", "),
             )
         };
-        let method = method_class(f);
-        let vis = if method.is_some() {
-            "public static "
-        } else {
-            ""
-        };
-        let def = format!("{vis}{body}");
+        let entry = Entry { signature, body };
         let ns_index = match by_ns.iter().position(|(n, _)| *n == ns) {
             Some(i) => i,
             None => {
@@ -208,15 +234,15 @@ pub fn wrapper(m: &Manifest) -> String {
                     .iter_mut()
                     .find(|d| matches!(d, Def::Class { name, .. } if *name == class))
                 {
-                    methods.push(def);
+                    methods.push(entry);
                 } else {
                     defs.push(Def::Class {
                         name: class,
-                        methods: vec![def],
+                        methods: vec![entry],
                     });
                 }
             }
-            None => defs.push(Def::Function(def)),
+            None => defs.push(Def::Function(entry)),
         }
     }
     for (ns, defs) in by_ns {
@@ -231,20 +257,14 @@ pub fn wrapper(m: &Manifest) -> String {
                 out.push('\n');
             }
             match def {
-                Def::Function(code) => {
-                    for line in code.lines() {
-                        let _ = writeln!(out, "    {line}");
-                    }
-                }
+                Def::Function(entry) => write_entry(&mut out, entry, "    "),
                 Def::Class { name, methods } => {
                     let _ = writeln!(out, "    final class {name}\n    {{");
                     for (n, method) in methods.iter().enumerate() {
                         if n > 0 {
                             out.push('\n');
                         }
-                        for line in method.lines() {
-                            let _ = writeln!(out, "        {line}");
-                        }
+                        write_entry(&mut out, method, "        ");
                     }
                     out.push_str("    }\n");
                 }
@@ -603,6 +623,30 @@ mod tests {
         let w = wrapper(&m);
         assert!(
             w.contains("public static function size(array $xs = array())"),
+            "{w}"
+        );
+    }
+
+    #[test]
+    fn a_multiline_string_default_keeps_its_bytes() {
+        let mut m = manifest();
+        m.exports = crate::lang::php::exports(
+            "src/Def.php",
+            "<?php final class Def { public static function text(string $s = \"first\nnew Value()\nthird\"): string { return $s; } }",
+        );
+        let w = wrapper(&m);
+        assert!(
+            w.contains("public static function text(string $s = \"first\nnew Value()\nthird\")"),
+            "{w}"
+        );
+
+        m.exports = crate::lang::php::exports(
+            "src/f.php",
+            "<?php function text(string $s = \"first\nnew Value()\nthird\"): string { return $s; }",
+        );
+        let w = wrapper(&m);
+        assert!(
+            w.contains("function text(string $s = \"first\nnew Value()\nthird\")"),
             "{w}"
         );
     }
