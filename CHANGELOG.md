@@ -32,6 +32,13 @@
   `__dict__` is reported as a mismatch. They all used to compare equal by type name (#1093,
   #1101 by @m3lonxd).
 
+- PHP: a public static method of a class whose public members are all static methods now
+  bridges, records and diffs like a top-level function, and the wrapper replaces the class with a
+  `final class` of the same name. A class with instance methods, static properties or other public
+  members keeps its static methods in PHP, with the reason. A class with one kept method keeps all
+  its methods, whether the reason is a `void` return or `--keep`, and the wrapper keeps a default
+  that ends in `)` (`array()`, `(1)`) (#1046 by @Ilhan-separ).
+
 ## 5.1.0 (2026-11-30)
 
 - An interrupted `fuzz` round (Ctrl-C, a killed process) no longer leaves its cases in

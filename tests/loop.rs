@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rust_anything::bridge::{self, Kind, Manifest};
+use rust_anything::codegen_php;
 use rust_anything::harness::{self, DiffOptions, RecordOptions};
 use rust_anything::shadow;
 use rust_anything::walk::Canonical;
@@ -3475,11 +3476,12 @@ fn php_functions_bridge_record_and_diff() {
     );
     let refused = shadow::shadow(&dir, None).unwrap_err().to_string();
     assert!(refused.contains("cannot redefine a function"), "{refused}");
+    let statics_dir = dir.join("statics");
     let statics = bridge::bridge(&bridge::Options {
         root: &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/php"),
         unit: "src/Text/Slug.php",
         kind: None,
-        out: Some(dir.with_extension("statics")),
+        out: Some(statics_dir.clone()),
         name: None,
         force: false,
         keep: Vec::new(),
@@ -3488,9 +3490,28 @@ fn php_functions_bridge_record_and_diff() {
         as_json: Vec::new(),
         allocator: Default::default(),
     })
-    .unwrap_err()
-    .to_string();
-    assert!(statics.contains("a static method"), "{statics}");
+    .unwrap();
+    assert_eq!(statics.kind, Kind::Ffi);
+    let statics_manifest = Manifest::load(&statics_dir).unwrap();
+    let statics_wrapper =
+        std::fs::read_to_string(statics_dir.join(codegen_php::wrapper_path(&statics_manifest)))
+            .unwrap();
+    assert!(
+        statics_wrapper.contains("namespace Acme\\Textkit\\Text {"),
+        "{statics_wrapper}"
+    );
+    assert!(
+        statics_wrapper.contains("final class Slug"),
+        "{statics_wrapper}"
+    );
+    assert!(
+        statics_wrapper.contains("public static function slugify(string $text, string $sep = '-')"),
+        "{statics_wrapper}"
+    );
+    assert!(
+        statics_wrapper.contains("public static function truncate(string $text, int $max)"),
+        "{statics_wrapper}"
+    );
     if !common::have_with(
         "php",
         &[
@@ -3615,6 +3636,166 @@ fn php_functions_bridge_record_and_diff() {
         "{:?}",
         diff.mismatches
     );
+    assert!(diff.passed > 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn php_static_methods_bridge_record_and_diff() {
+    if !common::have_with(
+        "php",
+        &[
+            "-d",
+            "ffi.enable=1",
+            "-r",
+            "exit(class_exists('FFI') ? 0 : 1);",
+        ],
+        "is missing or has no FFI extension",
+    ) {
+        return;
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/php-static");
+    let dir = std::env::temp_dir().join(format!("rust-anything-php-static-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let outcome = bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "src/",
+        kind: None,
+        out: Some(dir.clone()),
+        name: Some("static-text-rs".into()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    assert_eq!(outcome.kind, Kind::Ffi);
+    let manifest = Manifest::load(&dir).unwrap();
+    let kept: Vec<(&str, &str)> = manifest
+        .js_only
+        .iter()
+        .map(|j| (j.name.as_str(), j.reason.as_str()))
+        .collect();
+    assert_eq!(kept.len(), 4, "{kept:?}");
+    assert!(
+        kept.contains(&(
+            "cap",
+            "`Consts` has public constants, so its static methods stay in PHP"
+        )),
+        "{kept:?}"
+    );
+    assert!(
+        kept.contains(&(
+            "twice",
+            "`Blend` also has instance methods, so its static methods stay in PHP"
+        )),
+        "{kept:?}"
+    );
+    assert!(
+        kept.contains(&(
+            "reset",
+            "returns nothing: the recording only compares return values, so a port that does \
+             nothing would pass"
+        )),
+        "{kept:?}"
+    );
+    assert!(
+        kept.iter().any(|(name, reason)| *name == "size"
+            && reason.contains("`Voided` has a method that stays in PHP")
+            && reason.contains("`reset`: returns nothing")),
+        "{kept:?}"
+    );
+    let port = std::fs::read_to_string(dir.join("src/port.rs")).unwrap();
+    for signature in [
+        "pub fn count(text: String) -> Result<i64, String>",
+        "pub fn clamp(value: i64, lo: i64, hi: i64) -> Result<i64, String>",
+    ] {
+        assert!(port.contains(signature), "{signature}\n{port}");
+    }
+    assert!(!port.contains("pub fn size"), "{port}");
+    assert!(!port.contains("pub fn reset"), "{port}");
+    let wrapper = std::fs::read_to_string(dir.join(codegen_php::wrapper_path(&manifest))).unwrap();
+    for expected in [
+        "namespace Acme\\StaticText {",
+        "final class Words",
+        "public static function count(string $text)",
+        "public static function clamp(int $value, int $lo = 0, int $hi = 10)",
+        "\\RustAnything\\NativeStaticTextRs::call('count', [$text]);",
+    ] {
+        assert!(wrapper.contains(expected), "{expected}\n{wrapper}");
+    }
+    assert!(!wrapper.contains("class Blend"), "{wrapper}");
+    assert!(!wrapper.contains("class Consts"), "{wrapper}");
+    assert!(!wrapper.contains("class Voided"), "{wrapper}");
+    let lint = Command::new("php")
+        .arg("-l")
+        .arg(dir.join(codegen_php::wrapper_path(&manifest)))
+        .output()
+        .unwrap();
+    assert!(
+        lint.status.success(),
+        "invalid wrapper: {}",
+        String::from_utf8_lossy(&lint.stderr)
+    );
+
+    let inputs = dir.join("inputs.jsonl");
+    std::fs::write(
+        &inputs,
+        "{\"fn\": \"count\", \"args\": [\"hello\"]}\n\
+         {\"fn\": \"clamp\", \"args\": [42, {\"$undefined\": true}, 50]}\n\
+         {\"fn\": \"clamp\", \"args\": [5, 10, 0]}\n",
+    )
+    .unwrap();
+    let recorded = harness::record(&RecordOptions {
+        crate_dir: &dir,
+        count: 30,
+        inputs: Some(&inputs),
+        module: None,
+        resolve_from: None,
+        node_args: &[],
+        sandbox: false,
+    })
+    .unwrap();
+    assert!(recorded.cases > 0, "{recorded:?}");
+    assert!(recorded.errors > 0, "{recorded:?}");
+    let cases = std::fs::read_to_string(dir.join("cases.jsonl"))
+        .unwrap()
+        .replace(r#","post":true"#, "");
+    assert!(
+        cases.contains("{\"fn\":\"clamp\",\"args\":[42,{\"$undefined\":true},50],\"ok\":42}"),
+        "the default applies to an omitted middle argument: {cases}"
+    );
+    assert!(
+        cases.contains("\"error_type\":\"InvalidArgumentException\""),
+        "{cases}"
+    );
+
+    let mut port = port;
+    for (name, body) in [
+        ("count", "Ok(text.len() as i64)"),
+        (
+            "clamp",
+            "if lo > hi { return Err(\"InvalidArgumentException: lo is above hi\".into()); } \
+             Ok(lo.max(hi.min(value)))",
+        ),
+    ] {
+        let stub = format!("unimplemented!(\"port `{name}` from src/Words.php\")");
+        assert!(port.contains(&stub), "{stub}");
+        port = port.replace(&stub, body);
+    }
+    std::fs::write(dir.join("src/port.rs"), port).unwrap();
+    harness::build(&dir).unwrap();
+    let diff = harness::diff(&DiffOptions {
+        crate_dir: &dir,
+        module: None,
+        ignore_key_order: false,
+        float_tolerance: None,
+        node_args: &[],
+    })
+    .unwrap();
+    assert_eq!(diff.failed, 0, "{:?}", diff.mismatches);
     assert!(diff.passed > 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
