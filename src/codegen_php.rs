@@ -148,6 +148,16 @@ fn method_class(f: &ExportedFn) -> Option<String> {
     class.rsplit('\\').next().map(str::to_string)
 }
 
+/// The variable that holds the dispatcher's response. A parameter with the same name would
+/// overwrite it on write-back (`$answer = $answer['after'][0]`), so pick one no parameter uses.
+fn response_var(f: &ExportedFn) -> String {
+    let mut name = "__response".to_string();
+    while f.params.iter().any(|p| p.name == name) {
+        name.insert(0, '_');
+    }
+    format!("${name}")
+}
+
 pub fn wrapper(m: &Manifest) -> String {
     let (dylib, dll, so) = library_names(m);
     let class = native_class(m);
@@ -198,17 +208,18 @@ pub fn wrapper(m: &Manifest) -> String {
             // The dispatcher answers `{ret, after, error, stdout}`: each parameter taken by
             // reference gets its value after the call, the text is echoed, then the result is
             // returned or the error thrown.
+            let response = response_var(f);
             let writes: String = f
                 .mutates
                 .iter()
                 .enumerate()
-                .map(|(n, p)| format!("    ${p} = $answer['after'][{n}];\n"))
+                .map(|(n, p)| format!("    ${p} = {response}['after'][{n}];\n"))
                 .collect();
             format!(
-                "{{\n    $answer = \\RustAnything\\{class}::call('{name}', [{args}]);\n{writes}    \
-                 if ($answer['stdout'] !== '') {{\n        echo $answer['stdout'];\n    }}\n    \
-                 if ($answer['error'] !== null) {{\n        throw \\RustAnything\\Codec::error((string) $answer['error']);\n    }}\n    \
-                 return $answer['ret'];\n}}",
+                "{{\n    {response} = \\RustAnything\\{class}::call('{name}', [{args}]);\n{writes}    \
+                 if ({response}['stdout'] !== '') {{\n        echo {response}['stdout'];\n    }}\n    \
+                 if ({response}['error'] !== null) {{\n        throw \\RustAnything\\Codec::error((string) {response}['error']);\n    }}\n    \
+                 return {response}['ret'];\n}}",
                 name = f.name,
                 args = args.join(", "),
             )
@@ -611,6 +622,40 @@ mod tests {
             "{w}"
         );
         assert_eq!(w.matches("final class Words").count(), 1, "{w}");
+    }
+
+    #[test]
+    fn a_parameter_named_answer_cannot_shadow_the_response() {
+        let mut m = manifest();
+        let mut f = method("bump", r"Acme\bump(int &$answer)");
+        f.params = vec![Param {
+            name: "answer".into(),
+            ts_type: "int".into(),
+            ..Default::default()
+        }];
+        f.mutates = vec!["answer".into()];
+        m.exports = vec![f];
+        let w = wrapper(&m);
+        assert!(w.contains("$__response = \\RustAnything"), "{w}");
+        assert!(w.contains("$answer = $__response['after'][0]"), "{w}");
+        assert!(w.contains("return $__response['ret']"), "{w}");
+    }
+
+    #[test]
+    fn the_response_variable_avoids_every_parameter_name() {
+        let mut m = manifest();
+        let mut f = method("bump", r"Acme\bump(int &$__response)");
+        f.params = vec![Param {
+            name: "__response".into(),
+            ts_type: "int".into(),
+            ..Default::default()
+        }];
+        f.mutates = vec!["__response".into()];
+        m.exports = vec![f];
+        let w = wrapper(&m);
+        assert!(w.contains("$___response = \\RustAnything"), "{w}");
+        assert!(w.contains("$__response = $___response['after'][0]"), "{w}");
+        assert!(w.contains("return $___response['ret']"), "{w}");
     }
 
     #[test]

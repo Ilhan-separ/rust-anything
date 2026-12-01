@@ -43,6 +43,9 @@
   reason. A class with one kept method keeps all its methods, whether the reason is a `void`
   return or `--keep`, and the wrapper keeps a default that ends in `)` (`array()`, `(1)`) and a
   multiline string default byte for byte (#1046 by @Ilhan-separ).
+- The PHP wrapper names the dispatcher's response variable so no parameter can shadow it: a
+  by-reference parameter named `answer` used to overwrite `ret`, `after`, `stdout` and `error`
+  on write-back, so a successful call returned `null` or threw.
 
 ## 5.1.0 (2026-11-30)
 
