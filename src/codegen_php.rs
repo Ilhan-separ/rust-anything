@@ -445,7 +445,7 @@ const DRIVER_PHP: &str = r#"namespace {
             foreach (rust_anything_lines($casesPath) as $c) {
                 $summary['total']++;
                 $target = $targets[$c['fn']] ?? null;
-                if (!\is_string($target) || !\function_exists($target)) {
+                if (!\is_string($target) || !\is_callable($target)) {
                     if (!\in_array($c['fn'], $summary['missing'], true)) {
                         $summary['missing'][] = $c['fn'];
                     }
