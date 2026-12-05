@@ -415,6 +415,9 @@ fn clock_and_random(lang: Lang) -> &'static [&'static str] {
             "DateTime.Today",
             "DateTimeOffset.Now",
             "DateTimeOffset.UtcNow",
+            // Also `GetLocalNow`, `GetTimestamp` and `LocalTimeZone`. A `TimeProvider`
+            // passed in as a parameter is not the singleton.
+            "TimeProvider.System",
             "Random",
             "Guid.NewGuid",
             // Also `Environment.TickCount64`.
@@ -2176,13 +2179,16 @@ mod tests {
         for code in [
             "public static long Uptime() => Environment.TickCount64;",
             "public static long Stamp() => System.Diagnostics.Stopwatch.GetTimestamp();",
+            "public static long Now() => TimeProvider.System.GetUtcNow().ToUnixTimeSeconds();",
         ] {
             assert!(reason(Lang::Csharp, &[], code).is_some(), "{code}");
         }
-        // A member of something else that is not the `System` namespace is not the clock.
+        // A member of something else that is not the `System` namespace is not the clock, and
+        // neither is a `TimeProvider` passed in as a parameter.
         for code in [
             "public static long Ticks() => clock.DateTime.Now.Ticks;",
             "public static long Ticks() => MySystem.DateTime.Now.Ticks;",
+            "public static long Now(TimeProvider provider) => provider.GetUtcNow().ToUnixTimeSeconds();",
         ] {
             assert_eq!(reason(Lang::Csharp, &[], code), None, "{code}");
         }
@@ -2849,6 +2855,12 @@ function f(): string {
                 Risk::ClockAndRandom,
             ),
             (
+                Lang::Csharp,
+                "X.cs",
+                "class X { static long F() { return TimeProvider.System.GetUtcNow().ToUnixTimeSeconds(); } }",
+                Risk::ClockAndRandom,
+            ),
+            (
                 Lang::Kotlin,
                 "X.kt",
                 "fun f(): String? = System.getenv(\"A\")\n",
@@ -2928,6 +2940,18 @@ function f(): string {
                 Lang::C,
                 "sched.c",
                 "long elapsed(const struct clock_ops *ops, long start) {\n    return ops->time(0) - start;\n}\n",
+                Risk::ClockAndRandom,
+            ),
+            (
+                Lang::Csharp,
+                "X.cs",
+                "class X { static long F(TimeProvider provider) { return provider.GetUtcNow().ToUnixTimeSeconds(); } }",
+                Risk::ClockAndRandom,
+            ),
+            (
+                Lang::Csharp,
+                "X.cs",
+                "class X { static long F() { return MyTimeProvider.System.GetUtcNow().ToUnixTimeSeconds(); } }",
                 Risk::ClockAndRandom,
             ),
         ] {
