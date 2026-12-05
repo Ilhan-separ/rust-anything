@@ -416,8 +416,10 @@ fn clock_and_random(lang: Lang) -> &'static [&'static str] {
             "DateTimeOffset.Now",
             "DateTimeOffset.UtcNow",
             // Also `GetLocalNow`, `GetTimestamp` and `LocalTimeZone`. A `TimeProvider`
-            // passed in as a parameter is not the singleton.
-            "TimeProvider.System",
+            // passed in as a parameter is not the singleton. The trailing dot is the member
+            // boundary: `TimeProvider.Systematic` is another member. `find` trims it from the
+            // reason, and `System.TimeProvider.System.` still matches.
+            "TimeProvider.System.",
             "Random",
             "Guid.NewGuid",
             // Also `Environment.TickCount64`.
@@ -2180,6 +2182,7 @@ mod tests {
             "public static long Uptime() => Environment.TickCount64;",
             "public static long Stamp() => System.Diagnostics.Stopwatch.GetTimestamp();",
             "public static long Now() => TimeProvider.System.GetUtcNow().ToUnixTimeSeconds();",
+            "public static long Now() => System.TimeProvider.System.GetUtcNow().ToUnixTimeSeconds();",
         ] {
             assert!(reason(Lang::Csharp, &[], code).is_some(), "{code}");
         }
@@ -2189,6 +2192,7 @@ mod tests {
             "public static long Ticks() => clock.DateTime.Now.Ticks;",
             "public static long Ticks() => MySystem.DateTime.Now.Ticks;",
             "public static long Now(TimeProvider provider) => provider.GetUtcNow().ToUnixTimeSeconds();",
+            "public static long Now() => TimeProvider.Systematic.GetUtcNow().ToUnixTimeSeconds();",
         ] {
             assert_eq!(reason(Lang::Csharp, &[], code), None, "{code}");
         }
@@ -2861,6 +2865,12 @@ function f(): string {
                 Risk::ClockAndRandom,
             ),
             (
+                Lang::Csharp,
+                "X.cs",
+                "class X { static long F() { return System.TimeProvider.System.GetUtcNow().ToUnixTimeSeconds(); } }",
+                Risk::ClockAndRandom,
+            ),
+            (
                 Lang::Kotlin,
                 "X.kt",
                 "fun f(): String? = System.getenv(\"A\")\n",
@@ -2952,6 +2962,12 @@ function f(): string {
                 Lang::Csharp,
                 "X.cs",
                 "class X { static long F() { return MyTimeProvider.System.GetUtcNow().ToUnixTimeSeconds(); } }",
+                Risk::ClockAndRandom,
+            ),
+            (
+                Lang::Csharp,
+                "X.cs",
+                "class X { static long F() { return TimeProvider.Systematic.GetUtcNow().ToUnixTimeSeconds(); } }",
                 Risk::ClockAndRandom,
             ),
         ] {
